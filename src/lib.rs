@@ -72,8 +72,10 @@ struct State {
     prev_slots: Vec<SlotSig>,
     prev_at: Vec<[f32; 2]>,
     prev_carried: SlotSig,
+    frame_buf: scene::Frame,
     last_mouse: Option<[f32; 2]>,
     last_frame: Option<Instant>,
+    options_at: Option<Instant>,
     held: Option<Emitter>,
     hovered: Option<(usize, Emitter)>,
     idle: BTreeMap<usize, Emitter>,
@@ -131,15 +133,18 @@ impl Hooks for Mod {
     // What the slots held is read from the last frame's drawing (see `scene`).
     fn screen_render_background(&self, host: &dyn ClientHost, event: &mut ScreenRenderBackgroundEvent<'_>) {
         let Ok(mut st) = self.state.lock() else { return };
-        let drawn = scene::take();
+        let mut drawn = std::mem::take(&mut st.frame_buf);
+        scene::take_into(&mut drawn);
 
         // A gap in frames means the screen was closed: what changed meanwhile is not a move.
         let now = Instant::now();
         let dt = st.last_frame.map_or(0.0, |t| (now - t).as_secs_f32());
-        if st.last_frame.is_none() || dt > 0.25 {
+        let reset = st.last_frame.is_none() || dt > 0.25;
+        if reset {
             st.prev_slots.clear();
             st.prev_at.clear();
-            st.prev_carried = SlotSig::default();
+            st.prev_carried.item.clear();
+            st.prev_carried.count = 0;
             st.held = None;
             st.hovered = None;
             st.idle.clear();
@@ -148,23 +153,39 @@ impl Hooks for Mod {
             st.last_mouse = None;
         }
         st.last_frame = Some(now);
-        st.options = Options::read(host);
-        let o = st.options;
-        tilt::set_strength(if o.enabled && o.swing { o.swing_strength } else { 0.0 });
-        if let Ok(mut w) = particles::WORLD.lock() {
-            w.limit = o.limit.max(1);
-            w.opacity = o.opacity;
-            w.scale = o.size;
-            w.life_scale = o.lifetime / 2.0;
-            w.newest_goes = o.newest_goes;
-            w.fade_on_limit = o.fade_out;
+
+        let refresh_opts = reset
+            || settings::take_dirty()
+            || st.options_at.is_none_or(|t| now.saturating_duration_since(t).as_secs_f32() >= 0.25);
+        if refresh_opts {
+            st.options = Options::read(host);
+            st.options_at = Some(now);
+            let o = st.options;
+            tilt::set_strength(if o.enabled && o.swing { o.swing_strength } else { 0.0 });
+            if let Ok(mut w) = particles::WORLD.lock() {
+                w.limit = o.limit.max(1);
+                w.opacity = o.opacity;
+                w.scale = o.size;
+                w.life_scale = o.lifetime / 2.0;
+                w.newest_goes = o.newest_goes;
+                w.fade_on_limit = o.fade_out;
+            }
         }
+        let o = st.options;
         if !o.enabled {
             flight::clear();
             particles::clear();
+            st.frame_buf = drawn;
             return;
         }
-        observe(host, &mut st, &drawn, event.screen.mouse, dt.min(0.1));
+        if !drawn.active_slots().is_empty()
+            || drawn.carried_active().is_some()
+            || !st.prev_slots.is_empty()
+            || st.prev_carried.count > 0
+        {
+            observe(host, &mut st, &drawn, event.screen.mouse, dt.min(0.1));
+        }
+        st.frame_buf = drawn;
     }
 
     fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
@@ -281,10 +302,11 @@ impl Hooks for Mod {
     }
 }
 
-fn sig_of(drawn: Option<&scene::Drawn>) -> SlotSig {
-    match drawn.filter(|d| d.count > 0 && !d.item.is_empty()) {
-        Some(d) => SlotSig { item: d.item.clone(), count: d.count },
-        None => SlotSig::default(),
+fn drawn_parts(d: &scene::Drawn) -> (&str, u32) {
+    if d.count > 0 && !d.item.is_empty() {
+        (&d.item, d.count)
+    } else {
+        ("", 0)
     }
 }
 
@@ -308,40 +330,60 @@ fn shed(host: &dyn ClientHost, o: &Options, item: &str, cause: Cause, at: [f32; 
 }
 
 fn observe(host: &dyn ClientHost, st: &mut State, drawn: &scene::Frame, mouse: [f32; 2], dt: f32) {
-    let at: Vec<[f32; 2]> = drawn.slots.iter().map(|(at, _)| *at).collect();
-    let now: Vec<SlotSig> = drawn.slots.iter().map(|(_, d)| sig_of(Some(d))).collect();
-    let held = sig_of(drawn.carried.as_ref());
+    let slots = drawn.active_slots();
+    let (held_item, held_count) = match drawn.carried_active() {
+        Some(c) => (c.item.as_str(), c.count),
+        None => ("", 0),
+    };
     // The game moved stacks itself when the cursor held the same thing before and after.
-    let by_game = held == st.prev_carried;
-    st.prev_carried = held.clone();
+    let by_game = held_count == st.prev_carried.count && held_item == st.prev_carried.item;
+    if !by_game {
+        st.prev_carried.item.clear();
+        st.prev_carried.item.push_str(held_item);
+        st.prev_carried.count = held_count;
+    }
     let o = st.options;
 
     // Compare only with a frame that drew the same slots in the same places.
-    if !at.is_empty() && st.prev_at == at {
-        let before = st.prev_slots.clone();
-        for (i, (a, b)) in before.iter().zip(now.iter()).enumerate() {
-            let rect = at[i];
+    let same_layout = !slots.is_empty()
+        && slots.len() == st.prev_at.len()
+        && slots.iter().zip(st.prev_at.iter()).all(|((at, _), prev)| *at == *prev);
+
+    if same_layout {
+        let before = &st.prev_slots;
+        for (i, (a, (rect, d))) in before.iter().zip(slots.iter()).enumerate() {
+            let (b_item, b_count) = drawn_parts(d);
+            if a.count == b_count && a.item == b_item {
+                continue;
+            }
+            let _ = i;
             let centre = [rect[0] + 8.0, rect[1] + 8.0];
-            if b.count > 0 && (a.item != b.item || b.count > a.count) {
+            if b_count > 0 && (a.item != b_item || b_count > a.count) {
                 // A stack landed here.
                 let source = by_game
                     .then(|| {
-                        before.iter().zip(now.iter()).position(|(was, is)| {
-                            was.count > 0 && was.item == b.item && (is.item != b.item || is.count < was.count)
+                        before.iter().zip(slots.iter()).position(|(was, (_, is_d))| {
+                            let (is_item, is_count) = drawn_parts(is_d);
+                            was.count > 0
+                                && was.item == b_item
+                                && (is_item != b_item || is_count < was.count)
                         })
                     })
                     .flatten()
-                    .map(|j| at[j]);
+                    .map(|j| slots[j].0);
                 if let Some(from) = source.filter(|_| o.flight) {
-                    flight::start(from, rect);
+                    flight::start(from, *rect);
                     continue;
                 }
-                shed(host, &o, &b.item, Cause::Put, centre, by_game);
-            } else if a.count > 0 && (a.item != b.item || b.count < a.count) {
+                shed(host, &o, b_item, Cause::Put, centre, by_game);
+            } else if a.count > 0 && (a.item != b_item || b_count < a.count) {
                 // A stack (or part of it) left this slot.
                 // Thrown out with a key, nothing lands anywhere: nothing is shed then.
-                let landed = before.iter().zip(now.iter()).any(|(was, is)| {
-                    is.count > 0 && is.item == a.item && (was.item != is.item || is.count > was.count)
+                let landed = before.iter().zip(slots.iter()).any(|(was, (_, is_d))| {
+                    let (is_item, is_count) = drawn_parts(is_d);
+                    is_count > 0
+                        && is_item == a.item
+                        && (was.item != is_item || is_count > was.count)
                 });
                 if by_game && !landed {
                     continue;
@@ -350,9 +392,22 @@ fn observe(host: &dyn ClientHost, st: &mut State, drawn: &scene::Frame, mouse: [
             }
         }
     }
-    if !at.is_empty() {
-        st.prev_slots = now;
-        st.prev_at = at;
+    if !slots.is_empty() {
+        if st.prev_slots.len() < slots.len() {
+            st.prev_slots.resize_with(slots.len(), SlotSig::default);
+        } else {
+            st.prev_slots.truncate(slots.len());
+        }
+        st.prev_at.clear();
+        for (dst, (at, d)) in st.prev_slots.iter_mut().zip(slots.iter()) {
+            let (item, count) = drawn_parts(d);
+            if dst.item != item {
+                dst.item.clear();
+                dst.item.push_str(item);
+            }
+            dst.count = count;
+            st.prev_at.push(*at);
+        }
     }
 
     let mouse = drawn.cursor.unwrap_or(mouse);
@@ -360,16 +415,56 @@ fn observe(host: &dyn ClientHost, st: &mut State, drawn: &scene::Frame, mouse: [
         .prev_at
         .iter()
         .position(|at| (at[0]..at[0] + 16.0).contains(&mouse[0]) && (at[1]..at[1] + 16.0).contains(&mouse[1]));
-    let under_item = under
-        .and_then(|i| st.prev_slots.get(i).filter(|s| s.count > 0).map(|s| (i, s.item.clone())));
-    st.pointed = (held.count > 0)
-        .then(|| held.item.clone())
-        .or_else(|| under_item.as_ref().map(|(_, item)| item.clone()));
+    let under_idx = under.filter(|&i| st.prev_slots.get(i).is_some_and(|s| s.count > 0));
+    let pointed_str = if held_count > 0 {
+        Some(held_item)
+    } else {
+        under_idx.map(|i| st.prev_slots[i].item.as_str())
+    };
+    match pointed_str {
+        Some(item) => {
+            if st.pointed.as_deref() != Some(item) {
+                if let Some(p) = &mut st.pointed {
+                    p.clear();
+                    p.push_str(item);
+                } else {
+                    st.pointed = Some(item.to_owned());
+                }
+            }
+        }
+        None => st.pointed = None,
+    }
+
+    let run_idle = o.idle.on && !st.prev_slots.is_empty();
+    let run_hover = o.hover.on
+        && under_idx.is_some_and(|i| items::allows(host, o.list_mode, &st.prev_slots[i].item));
+    let run_cursor = held_count > 0 && o.cursor.on && items::allows(host, o.list_mode, held_item);
+
+    if !o.idle.on && !st.idle.is_empty() {
+        st.idle.clear();
+    }
+    if !run_hover {
+        st.hovered = None;
+    }
+    if held_count == 0 {
+        st.last_mouse = None;
+        st.held = None;
+    }
+
+    if !run_idle && !run_hover && !run_cursor {
+        if held_count > 0 {
+            st.last_mouse = Some(mouse);
+            if st.held.as_ref().is_none_or(|e| e.item != held_item) {
+                st.held = Some(Emitter::new(held_item));
+            }
+        }
+        return;
+    }
 
     let Ok(mut w) = particles::WORLD.lock() else { return };
 
     // Every stack sitting in a slot.
-    if o.idle.on {
+    if run_idle {
         for (i, (slot, at)) in st.prev_slots.iter().zip(st.prev_at.iter()).enumerate() {
             if slot.count == 0 || !items::allows(host, o.list_mode, &slot.item) {
                 st.idle.remove(&i);
@@ -381,41 +476,35 @@ fn observe(host: &dyn ClientHost, st: &mut State, drawn: &scene::Frame, mouse: [
             }
             emitter.run(&mut w, [at[0] + 8.0, at[1] + 8.0], dt, 0.0, o.idle);
         }
-    } else {
-        st.idle.clear();
     }
 
     // The stack under the pointer.
-    match under_item.filter(|(_, item)| o.hover.on && items::allows(host, o.list_mode, item)) {
-        Some((i, item)) => {
-            if st.hovered.as_ref().is_none_or(|(at, e)| *at != i || e.item != item) {
-                st.hovered = Some((i, Emitter::new(&item)));
-            }
-            let at = [st.prev_at[i][0] + 8.0, st.prev_at[i][1] + 8.0];
-            if let Some((_, emitter)) = st.hovered.as_mut() {
-                emitter.run(&mut w, at, dt, 0.0, o.hover);
-            }
+    if run_hover && let Some(i) = under_idx {
+        let item = st.prev_slots[i].item.as_str();
+        if st.hovered.as_ref().is_none_or(|(at, e)| *at != i || e.item != item) {
+            st.hovered = Some((i, Emitter::new(item)));
         }
-        None => st.hovered = None,
+        let at = [st.prev_at[i][0] + 8.0, st.prev_at[i][1] + 8.0];
+        if let Some((_, emitter)) = st.hovered.as_mut() {
+            emitter.run(&mut w, at, dt, 0.0, o.hover);
+        }
     }
 
     // The stack on the cursor sheds as it hangs and as it travels.
-    if held.count == 0 {
-        st.last_mouse = None;
-        st.held = None;
+    if held_count == 0 {
         return;
     }
     let moved = st.last_mouse.map_or(0.0, |l| (mouse[0] - l[0]).hypot(mouse[1] - l[1]));
     st.last_mouse = Some(mouse);
-    if st.held.as_ref().is_none_or(|e| e.item != held.item) {
-        st.held = Some(Emitter::new(&held.item));
+    if st.held.as_ref().is_none_or(|e| e.item != held_item) {
+        st.held = Some(Emitter::new(held_item));
     }
-    if !o.cursor.on || !items::allows(host, o.list_mode, &held.item) {
+    if !run_cursor {
         return;
     }
     let centre = tilt::centre();
     let mut middle = [mouse[0] + centre[0], mouse[1] + centre[1]];
-    if held.item.ends_with("torch") && centre[1] > 0.0 {
+    if held_item.ends_with("torch") && centre[1] > 0.0 {
         // A torch hangs flame down: its flame is below its middle, not above.
         middle[1] += 12.0;
     }

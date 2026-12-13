@@ -1,8 +1,15 @@
 //! The player's choices: one table, shown on the mod's own screen (see `ui`) and, as a
 //! plain list, under Options > Mods > inventory dynamics > Config.
 use mod_api::{ClientHost, Registrar, SettingSpec};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const ID: &str = "inventory_dynamics";
+
+static DIRTY: AtomicBool = AtomicBool::new(true);
+
+pub fn take_dirty() -> bool {
+    DIRTY.swap(false, Ordering::AcqRel)
+}
 
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -94,6 +101,7 @@ pub fn set(host: &dyn ClientHost, setting: &Setting, value: f32) {
         Kind::Choice(options, _) => (value as usize % options.len()).to_string(),
     };
     host.set_setting(ID, setting.key, &text);
+    DIRTY.store(true, Ordering::Release);
 }
 
 /// Where particles can come from, each with its own switch and rates.
@@ -162,37 +170,38 @@ impl Default for Options {
 
 impl Options {
     pub fn read(host: &dyn ClientHost) -> Self {
-        let v = |key: &str| find(key).map_or(0.0, |s| get(host, s));
-        let on = |key: &str| v(key) > 0.5;
-        let all = v("fragment_amount");
-        let wait = v("cooldown");
-        let source = |switch: &str, count: &str, cooldown: &str| Source {
-            on: on(switch),
-            count: all * v(count),
-            cooldown: (wait * v(cooldown)).max(0.01),
+        let on = |key: &str, default: bool| host.setting_bool(key).unwrap_or(default);
+        let f = |key: &str, default: f32| host.setting_f64(key).map_or(default, |v| v as f32);
+        let ch = |key: &str, default: usize| host.setting_choice(key).map_or(default, |v| v as usize);
+        let all = f("fragment_amount", 1.0);
+        let wait = f("cooldown", 1.0);
+        let source = |switch: &str, sw_def: bool, count: &str, cooldown: &str| Source {
+            on: on(switch, sw_def),
+            count: all * f(count, 1.0),
+            cooldown: (wait * f(cooldown, 1.0)).max(0.01),
         };
         Self {
-            enabled: on("enabled"),
-            inventory_button: on("inventory_button"),
-            swing: on("swing"),
-            swing_strength: v("swing_strength"),
-            flight: on("flight"),
-            cursor: source("cursor_fragments", "cursor_count", "cursor_cooldown"),
-            hover: source("hover_fragments", "hover_count", "hover_cooldown"),
-            idle: source("idle_fragments", "idle_count", "idle_cooldown"),
-            actions: on("slot_fragments"),
-            take: on("take_fragments"),
-            put: on("put_fragments"),
-            quick_move: on("quick_move_fragments"),
-            action_count: all * v("action_count"),
-            action_chance: v("action_chance") / 100.0,
-            list_mode: v("list_mode") as usize,
-            newest_goes: v("deletion_mode") > 0.5,
-            fade_out: v("fade_out"),
-            size: v("fragment_size"),
-            opacity: v("fragment_opacity"),
-            lifetime: v("fragment_lifetime"),
-            limit: v("fragment_limit") as usize,
+            enabled: on("enabled", true),
+            inventory_button: on("inventory_button", true),
+            swing: on("swing", true),
+            swing_strength: f("swing_strength", 1.0),
+            flight: on("flight", true),
+            cursor: source("cursor_fragments", true, "cursor_count", "cursor_cooldown"),
+            hover: source("hover_fragments", false, "hover_count", "hover_cooldown"),
+            idle: source("idle_fragments", false, "idle_count", "idle_cooldown"),
+            actions: on("slot_fragments", true),
+            take: on("take_fragments", true),
+            put: on("put_fragments", true),
+            quick_move: on("quick_move_fragments", true),
+            action_count: all * f("action_count", 1.0),
+            action_chance: f("action_chance", 100.0) / 100.0,
+            list_mode: ch("list_mode", 0),
+            newest_goes: ch("deletion_mode", 0) > 0,
+            fade_out: f("fade_out", 0.0),
+            size: f("fragment_size", 1.0),
+            opacity: f("fragment_opacity", 1.0),
+            lifetime: f("fragment_lifetime", 2.0),
+            limit: f("fragment_limit", 5000.0) as usize,
         }
     }
 }

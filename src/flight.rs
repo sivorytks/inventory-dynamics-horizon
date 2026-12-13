@@ -2,6 +2,7 @@
 //!
 //! The destination slot is not drawn in place until the flight is over: the game
 //! asks here, slot by slot, where to draw what.
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -19,29 +20,43 @@ struct Flight {
 }
 
 static FLIGHTS: Mutex<Vec<Flight>> = Mutex::new(Vec::new());
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn start(from: [f32; 2], to: [f32; 2]) {
     if let Ok(mut flights) = FLIGHTS.lock() {
         flights.retain(|f| f.to != to);
         flights.push(Flight { from, to, started: Instant::now() });
+        ACTIVE.store(true, Ordering::Release);
     }
 }
 
 pub fn clear() {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
     if let Ok(mut flights) = FLIGHTS.lock() {
         flights.clear();
+        ACTIVE.store(false, Ordering::Release);
     }
 }
 
 /// For the slot whose top left corner is `slot`: where to draw its stack right now,
 /// the pivot of the lean and its `[sin, cos]`. `None` when nothing is flying there.
 pub fn pose(slot: [f32; 2]) -> Option<([f32; 2], [f32; 2], [f32; 2])> {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
     let mut flights = FLIGHTS.lock().ok()?;
-    flights.retain(|f| f.started.elapsed().as_secs_f32() < tuning::TOTAL);
+    let now = Instant::now();
+    flights.retain(|f| now.saturating_duration_since(f.started).as_secs_f32() < tuning::TOTAL);
+    if flights.is_empty() {
+        ACTIVE.store(false, Ordering::Release);
+        return None;
+    }
     let flight = flights
         .iter()
         .find(|f| (f.to[0] - slot[0]).abs() < 0.5 && (f.to[1] - slot[1]).abs() < 0.5)?;
-    let t = flight.started.elapsed().as_secs_f32();
+    let t = now.saturating_duration_since(flight.started).as_secs_f32();
     let along = (t / tuning::TRAVEL).min(1.0);
     let along = along * along * (3.0 - 2.0 * along);
     let at = [

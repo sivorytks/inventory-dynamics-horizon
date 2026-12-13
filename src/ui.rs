@@ -5,6 +5,7 @@ use crate::items;
 use crate::settings::{self, ID, Kind, Setting};
 use mod_api::{ClientHost, DrawContext};
 use std::sync::Mutex;
+use std::time::Instant;
 
 mod colour {
     pub const SHADE: u32 = 0xB00B_1028;
@@ -38,6 +39,8 @@ enum Hit {
 struct Screen {
     tab: usize,
     scroll: f32,
+    scroll_target: f32,
+    last_frame: Option<Instant>,
     /// What is where, from the last drawing: `[x, y, width, height]`.
     hits: Vec<([f32; 4], Hit)>,
     /// The slider being dragged, and its bar's `[x, width]`.
@@ -54,6 +57,8 @@ struct Screen {
 static SCREEN: Mutex<Screen> = Mutex::new(Screen {
     tab: 0,
     scroll: 0.0,
+    scroll_target: 0.0,
+    last_frame: None,
     hits: Vec::new(),
     drag: None,
     closing: false,
@@ -121,6 +126,8 @@ pub fn tick(host: &mut dyn ClientHost) {
     if s.shown && !ours {
         s.shown = false;
         s.drag = None;
+        s.last_frame = None;
+        s.scroll = s.scroll_target;
         if std::mem::take(&mut s.from_inventory) {
             host.open_inventory();
         }
@@ -250,16 +257,44 @@ pub fn render(host: &dyn ClientHost, draw: &mut dyn DrawContext, mouse: [f32; 2]
     }
     draw.fill([left, 37.0, width - 2.0 * left, 1.0], colour::EDGE);
 
-    // The rows, as many as fit, from the scrolled place.
+    // The rows, smoothly scrolled in GUI pixels and clipped to the viewport.
     let (top, bottom) = (42.0, height - 8.0);
+    let view_h = (bottom - top).max(0.0);
     let all = lines(host, s.tab);
-    let room = ((bottom - top) / ROW).floor() as usize;
-    let most = all.len().saturating_sub(room);
-    s.scroll = s.scroll.clamp(0.0, most as f32);
+    let content_h = all.len() as f32 * ROW;
+    let max_scroll = (content_h - view_h).max(0.0);
+    s.scroll_target = s.scroll_target.clamp(0.0, max_scroll);
+    let now = Instant::now();
+    let dt = s
+        .last_frame
+        .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32())
+        .clamp(0.0, 0.1);
+    s.last_frame = Some(now);
+    let diff = s.scroll_target - s.scroll;
+    if diff.abs() <= 0.25 {
+        s.scroll = s.scroll_target;
+    } else if dt > 0.0 {
+        let factor = 1.0 - 0.5_f32.powf(dt * 20.0);
+        s.scroll = (s.scroll + diff * factor).clamp(0.0, max_scroll);
+    } else {
+        s.scroll = s.scroll.clamp(0.0, max_scroll);
+    }
+
+    let in_list = inside([left, top, list_w, view_h], mouse);
+    let list_mouse = if in_list { mouse } else { [-10_000.0, -10_000.0] };
     let mut hovered: Option<(String, String)> = None;
-    let mut y = top;
-    for line in all.into_iter().skip(s.scroll as usize).take(room) {
+    let clipped = draw.push_clip([left, top, list_w, view_h]).is_ok();
+    for (idx, line) in all.into_iter().enumerate() {
+        let y = top + idx as f32 * ROW - s.scroll;
+        if y + ROW <= top || y >= bottom {
+            continue;
+        }
         let row = [left, y, list_w, ROW - 2.0];
+        let clip_hit = |[hx, hy, hw, hh]: [f32; 4]| -> Option<[f32; 4]> {
+            let y0 = hy.max(top);
+            let y1 = (hy + hh).min(bottom);
+            (y1 > y0).then_some([hx, y0, hw, y1 - y0])
+        };
         match line {
             Line::Section(name) => {
                 let text = tr(host, &format!("{ID}.section.{name}"));
@@ -276,15 +311,17 @@ pub fn render(host: &dyn ClientHost, draw: &mut dyn DrawContext, mouse: [f32; 2]
                 draw.fill(row, colour::ROW);
                 draw.text(&item, [left + 5.0, y + 3.0], colour::TEXT, true);
                 let at = [left + list_w - RESET, y, RESET, ROW - 2.0];
-                button(draw, at, "x", mouse, false);
-                s.hits.push((at, Hit::Remove(index)));
+                button(draw, at, "x", list_mouse, false);
+                if let Some(hit) = clip_hit(at) {
+                    s.hits.push((hit, Hit::Remove(index)));
+                }
             }
             Line::Setting(setting) => {
                 let value = settings::get(host, setting);
                 let dim = dimmed(host, setting);
                 let main = [left, y, list_w - RESET - 2.0, ROW - 2.0];
-                let over = inside(row, mouse);
-                draw.fill(main, if inside(main, mouse) { colour::HOVER } else { colour::ROW });
+                let over = inside(row, list_mouse);
+                draw.fill(main, if inside(main, list_mouse) { colour::HOVER } else { colour::ROW });
                 let (shown, ink) = match setting.kind {
                     Kind::Toggle(_) if value > 0.5 => {
                         (tr(host, &format!("{ID}.value.on")), colour::ACCENT_HI)
@@ -310,10 +347,14 @@ pub fn render(host: &dyn ClientHost, draw: &mut dyn DrawContext, mouse: [f32; 2]
                 draw.text(&shown, [main[0] + main[2] - w - 5.0, y + 3.0], ink, true);
                 let at = [left + list_w - RESET, y, RESET, ROW - 2.0];
                 let changed = (value - settings::default_of(setting)).abs() > 0.001;
-                button(draw, at, "", mouse, false);
+                button(draw, at, "", list_mouse, false);
                 reset_icon(draw, at, if changed { colour::ACCENT_HI } else { colour::MUTED });
-                s.hits.push((main, Hit::Row(setting.key)));
-                s.hits.push((at, Hit::Reset(setting.key)));
+                if let Some(hit) = clip_hit(main) {
+                    s.hits.push((hit, Hit::Row(setting.key)));
+                }
+                if let Some(hit) = clip_hit(at) {
+                    s.hits.push((hit, Hit::Reset(setting.key)));
+                }
                 if over {
                     hovered = Some((
                         label,
@@ -322,12 +363,14 @@ pub fn render(host: &dyn ClientHost, draw: &mut dyn DrawContext, mouse: [f32; 2]
                 }
             }
         }
-        y += ROW;
     }
-    if most > 0 {
-        let track = bottom - top;
-        let thumb = (track * room as f32 / (room + most) as f32).max(12.0);
-        let at = top + (track - thumb) * s.scroll / most as f32;
+    if clipped {
+        let _ = draw.pop_clip();
+    }
+    if max_scroll > 0.0 {
+        let track = view_h;
+        let thumb = (track * view_h / content_h).max(12.0);
+        let at = top + (track - thumb) * s.scroll / max_scroll;
         draw.fill([left + list_w + 2.0, top, 2.0, track], colour::ROW);
         draw.fill([left + list_w + 2.0, at, 2.0, thumb], colour::ACCENT);
     }
@@ -370,6 +413,7 @@ pub fn press(host: &dyn ClientHost, mouse: [f32; 2], back: bool) {
         Hit::Tab(tab) => {
             s.tab = tab;
             s.scroll = 0.0;
+            s.scroll_target = 0.0;
         }
         Hit::Row(key) => {
             let Some(setting) = settings::find(key) else { return };
@@ -420,7 +464,10 @@ pub fn release() {
 }
 
 pub fn scroll(amount: f32) {
+    if amount.abs() <= f32::EPSILON {
+        return;
+    }
     if let Ok(mut s) = SCREEN.lock() {
-        s.scroll -= amount.signum() * 2.0;
+        s.scroll_target = (s.scroll_target - amount.signum() * ROW * 2.0).max(0.0);
     }
 }

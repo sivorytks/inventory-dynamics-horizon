@@ -4,7 +4,9 @@
 //! inventory drawing (see `mixins/draw_particles.rs`), because that is where the
 //! item textures and the game's particle sprites can be reached.
 use crate::art::Art;
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -155,6 +157,7 @@ impl World {
         p.life *= self.life_scale;
         p.size *= self.scale;
         self.particles.push(p);
+        HAS_PARTICLES.store(true, Ordering::Release);
     }
 
     /// Whether `item` was seen drawn as a block.
@@ -198,10 +201,44 @@ impl World {
 }
 
 pub static WORLD: Mutex<World> = Mutex::new(World::new());
+static HAS_PARTICLES: AtomicBool = AtomicBool::new(false);
+static TEX_GEN: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static KNOWN_CACHE: RefCell<(u64, HashSet<String>)> = RefCell::new((0, HashSet::new()));
+}
+
+/// Fast lock-free check whether any particle is currently live.
+pub fn has_any() -> bool {
+    HAS_PARTICLES.load(Ordering::Acquire)
+}
 
 /// Whether the game has drawn this item for us to cut pieces from.
 pub fn knows(item: &str) -> bool {
-    WORLD.lock().is_ok_and(|w| w.textures.contains_key(item))
+    let cur_gen = TEX_GEN.load(Ordering::Acquire);
+    let cached = KNOWN_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.0 != cur_gen {
+            cache.0 = cur_gen;
+            cache.1.clear();
+            false
+        } else {
+            cache.1.contains(item)
+        }
+    });
+    if cached {
+        return true;
+    }
+    let known = WORLD.lock().is_ok_and(|w| w.textures.contains_key(item));
+    if known {
+        KNOWN_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.0 == cur_gen {
+                cache.1.insert(item.to_owned());
+            }
+        });
+    }
+    known
 }
 
 /// The vertices the game just drew for `item` (six per quad: position, texture),
@@ -257,9 +294,19 @@ pub fn learn(item: &str, quads: &[([f32; 2], [f32; 2])]) {
     if let Ok(mut w) = WORLD.lock() {
         if w.textures.len() > 2048 {
             w.textures.clear();
+            TEX_GEN.fetch_add(1, Ordering::AcqRel);
         }
         w.textures.insert(item.to_owned(), Texture { faces, block });
     }
+    let cur_gen = TEX_GEN.load(Ordering::Acquire);
+    KNOWN_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.0 != cur_gen {
+            cache.0 = cur_gen;
+            cache.1.clear();
+        }
+        cache.1.insert(item.to_owned());
+    });
 }
 
 /// Whether the game draws `item` as a block (a 3D model).
@@ -268,8 +315,12 @@ pub fn is_block(item: &str) -> bool {
 }
 
 pub fn clear() {
+    if !HAS_PARTICLES.load(Ordering::Acquire) {
+        return;
+    }
     if let Ok(mut w) = WORLD.lock() {
         w.particles.clear();
+        HAS_PARTICLES.store(false, Ordering::Release);
     }
 }
 
@@ -295,6 +346,9 @@ pub enum Uv {
 /// Steps the particles to now and hands out one quad per particle:
 /// corners, texture and colour as `0xAABBGGRR`.
 pub fn draw(mut quad: impl FnMut([[f32; 2]; 4], Uv, u32)) {
+    if !HAS_PARTICLES.load(Ordering::Acquire) {
+        return;
+    }
     let Ok(mut w) = WORLD.lock() else { return };
     let now = Instant::now();
     let dt = w.last.map_or(0.0, |t| (now - t).as_secs_f32());
@@ -304,6 +358,10 @@ pub fn draw(mut quad: impl FnMut([[f32; 2]; 4], Uv, u32)) {
         w.particles.clear();
     }
     w.step(dt.min(0.1));
+    if w.particles.is_empty() {
+        HAS_PARTICLES.store(false, Ordering::Release);
+        return;
+    }
     let opacity = w.opacity;
     for p in &w.particles {
         let t = (p.age / p.life).clamp(0.0, 1.0);
