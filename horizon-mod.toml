@@ -1,0 +1,69 @@
+id = "inventory_dynamics"
+name = "inventory dynamics"
+version = "0.1.0"
+description = "Lively inventory screens: the held stack swings on the cursor and sheds particles of its kind."
+authors = []
+license = "MIT"
+credits = "Behaviour inspired by LopyMine's Inventory Interactions and Inventory Particles; no code or assets used."
+# A native mod: Rust in src/, compiled by the launcher against the game build [native] pins, beside data/ and assets/.
+api = "0.2"
+side = "client"
+# registries: "May add blocks, items, mob effects and entity types to your worlds".
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
+
+# The stack on the cursor: note where its vertices begin, then lean everything drawn after that.
+[[native.mixin]]
+id = "tilt_begin"
+target = "horizon_client::game::inventory_slots::Game<'_>::draw_carried"
+kind = "BEFORE_CALL"
+selector = "self.draw_item"
+require = 1
+ordinal = 0
+helper = "src/mixins/tilt_begin.rs"
+bindings = [{ name = "batch", ty = "&mut HudBatch", value = "&mut *batch" }]
+
+[[native.mixin]]
+id = "tilt_end"
+target = "horizon_client::game::inventory_slots::Game<'_>::draw_carried"
+kind = "AFTER_CALL"
+result = "()"
+selector = "self.draw_item"
+require = 1
+ordinal = 0
+helper = "src/mixins/tilt_end.rs"
+bindings = [
+    { name = "game", ty = "&Game<'_>", value = "&*self" },
+    { name = "batch", ty = "&mut HudBatch", value = "&mut *batch" },
+]
+
+# A stack on its way to a slot is drawn en route instead of in the slot.
+[[native.mixin]]
+id = "slot_flight"
+target = "horizon_client::game::inventory_slots::Game<'_>::draw_slot_item"
+kind = "HEAD"
+cancellable = true
+helper = "src/mixins/slot_flight.rs"
+bindings = [
+    { name = "game", ty = "&Game<'_>", value = "&*self" },
+    { name = "batch", ty = "&mut HudBatch", value = "&mut *batch" },
+    { name = "stack", ty = "&Option<ItemStack>", value = "stack" },
+    { name = "x", ty = "f32", value = "x" },
+    { name = "y", ty = "f32", value = "y" },
+]
+
+# Particles are drawn over the slots, just before the stack on the cursor.
+[[native.mixin]]
+id = "draw_particles"
+target = "horizon_client::game::inventory_slots::Game<'_>::draw_carried"
+kind = "HEAD"
+helper = "src/mixins/draw_particles.rs"
+bindings = [
+    { name = "game", ty = "&Game<'_>", value = "&*self" },
+    { name = "batch", ty = "&mut HudBatch", value = "&mut *batch" },
+]
+
