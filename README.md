@@ -2,6 +2,8 @@
 
 Lively inventory screens for Horizon (Minecraft 26.3 in Rust).
 
+![Held items swinging and shedding particles](docs/media/inventory-dynamics.gif)
+
 - The stack on the cursor hangs from it and swings as you move it: tools by the handle,
   blocks from their top, long items (bread, ingots, buckets) from one end.
 - Items shed particles of their kind while held and where stacks land or leave slots:
