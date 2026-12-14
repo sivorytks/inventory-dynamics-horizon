@@ -1,6 +1,6 @@
 id = "inventory_dynamics"
 name = "Inventory Dynamics"
-version = "0.1.0"
+version = "0.1.1"
 description = "Lively inventory screens: the held stack swings on the cursor and sheds particles of its kind."
 authors = ["sivorytks"]
 license = "MIT"
@@ -67,3 +67,14 @@ bindings = [
     { name = "batch", ty = "&mut HudBatch", value = "&mut *batch" },
 ]
 
+
+# Horizon's Mods screen shows no icon for a native mod on its own.
+[[native.mixin]]
+id = "mod_icon"
+target = "horizon_client::game::native_hooks::Game<'_>::list_native_mods"
+kind = "RETURN"
+helper = "src/mixins/mod_icon.rs"
+bindings = [
+    { name = "original", ty = "()", value = "$value" },
+    { name = "game", ty = "&mut Game<'_>", value = "&mut *self" },
+]

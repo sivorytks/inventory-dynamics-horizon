@@ -5,6 +5,9 @@
 //! stacks fly to their new slot.
 //!
 //! Everything here is written from observed behaviour only; no third-party code or assets.
+/// The packaged icon, attached to the mod's entry on the Mods screen.
+pub const ICON_PNG: &[u8] = include_bytes!("../icon.png");
+
 pub mod families;
 pub mod art;
 pub mod flight;

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- The mod icon now shows on Horizon's Mods screen.
+
 ## 0.1.0
 
 First release, for Horizon Nightly `11cd443` (Minecraft 26.3).
