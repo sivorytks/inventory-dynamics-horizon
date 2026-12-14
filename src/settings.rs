@@ -1,5 +1,5 @@
 //! The player's choices: one table, shown on the mod's own screen (see `ui`) and, as a
-//! plain list, under Options > Mods > inventory dynamics > Config.
+//! plain list, under Options > Mods > Inventory Dynamics > Config.
 use mod_api::{ClientHost, Registrar, SettingSpec};
 use std::sync::atomic::{AtomicBool, Ordering};
 

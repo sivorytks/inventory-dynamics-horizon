@@ -1,8 +1,8 @@
 id = "inventory_dynamics"
-name = "inventory dynamics"
+name = "Inventory Dynamics"
 version = "0.1.0"
 description = "Lively inventory screens: the held stack swings on the cursor and sheds particles of its kind."
-authors = []
+authors = ["sivorytks"]
 license = "MIT"
 credits = "Behaviour inspired by LopyMine's Inventory Interactions and Inventory Particles; no code or assets used."
 # A native mod: Rust in src/, compiled by the launcher against the game build [native] pins, beside data/ and assets/.

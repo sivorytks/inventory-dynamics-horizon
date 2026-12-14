@@ -17,7 +17,13 @@ Lively inventory screens for Horizon (Minecraft 26.3 in Rust).
 The button beside the inventory, or **Ctrl+O**, opens the settings screen: tabs for general,
 spawning, physics and the item list. Point at an item and press **Ctrl+H** to add it to the
 blacklist or whitelist. Both keys can be changed in Controls, and the settings are also under
-**Options > Mods > inventory dynamics > Config**.
+**Options > Mods > Inventory Dynamics > Config**.
+
+## Install
+
+1. Download `inventory_dynamics.hmod` from the releases page.
+2. Put it in your profile's `horizon-native-mods/` folder and enable the mod in Horizon Launcher.
+3. Choose **Build and play** and accept the native code prompt.
 
 ## Compatibility
 
@@ -34,3 +40,12 @@ their code or assets and is not affiliated with their author.
 ## License
 
 MIT, see `LICENSE`.
+
+## Credits
+
+Thanks to LopyMine for the original idea and to Nexus for suggesting it. Written by AI coding
+agents (Claude Code and Antigravity) with human direction and testing.
+
+## Bugs and ideas
+
+Open an issue on this repository and say which screen or item it is. A short clip helps.
