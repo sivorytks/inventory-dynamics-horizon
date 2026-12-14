@@ -48,6 +48,10 @@ MIT, see `LICENSE`.
 Thanks to LopyMine for the original idea and to Nexus for suggesting it. Written by AI coding
 agents (Claude Code and Antigravity) with human direction and testing.
 
+Special thanks to the contributors of [Hopper](https://usehopper.dev)
+([source](https://github.com/hopper-rust/hopper), MIT), a tool for porting Java client mods to
+Horizon.
+
 ## Bugs and ideas
 
 Open an issue on this repository and say which screen or item it is. A short clip helps.
